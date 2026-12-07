@@ -2,7 +2,7 @@
   "name": "code-impact",
   "displayName": "Code Impact",
   "description": "Lightweight change-impact helper for VS Code",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "publisher": "landotakman1",
   "repository": {
     "type": "git",
@@ -54,10 +54,27 @@
       "properties": {
         "codeImpact.maxResults": {
           "type": "number",
-          "default": 12,
+          "default": 20,
           "minimum": 1,
-          "maximum": 30,
-          "description": "Maximum number of results to show"
+          "maximum": 100,
+          "description": "Maximum total number of results to show"
+        },
+        "codeImpact.maxPerFile": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Maximum matches to show per file"
+        },
+        "codeImpact.filePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/*.cs"
+          ],
+          "description": "Glob patterns of files to search (e.g. **/*.cs, **/*.{js,ts})"
         }
       }
     }

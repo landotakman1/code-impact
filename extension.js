@@ -3,13 +3,13 @@ const vscode = require('vscode');
 let currentWord = 'none';
 let treeDataProvider;
 let statusBarItem;
+let lastMatchCount = 0;
 
 function activate(context) {
-  // First-use welcome
   const hasSeenWelcome = context.globalState.get('codeImpact.hasSeenWelcome', false);
   if (!hasSeenWelcome) {
     vscode.window.showInformationMessage(
-      'Code Impact is ready! Place your cursor on a function to see where it is used. Open the Impact panel or hover for details.',
+      'Code Impact is ready! Place your cursor on a function or identifier to see where it is used. Open the Impact panel or hover for details.',
       'Got it',
       'Open Impact Panel'
     ).then(selection => {
@@ -20,7 +20,6 @@ function activate(context) {
     context.globalState.update('codeImpact.hasSeenWelcome', true);
   }
 
-  // Status bar item for persistent access
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.text = '$(list-tree) Impact';
   statusBarItem.tooltip = 'Code Impact – click to focus panel';
@@ -31,9 +30,8 @@ function activate(context) {
   treeDataProvider = new ImpactProvider();
   vscode.window.registerTreeDataProvider('impactView', treeDataProvider);
 
-  // Improved hover with richer context
   const hoverProvider = vscode.languages.registerHoverProvider(
-    { pattern: '**/*.cs' },
+    { pattern: '**/*.{cs,js,ts,jsx,tsx,py,java,cpp,h,hpp}' },
     {
       async provideHover(document, position) {
         const wordRange = document.getWordRangeAtPosition(position);
@@ -48,13 +46,10 @@ function activate(context) {
 
         const md = new vscode.MarkdownString();
         md.appendMarkdown(`**Impact: ${word}** (${matches.length} location${matches.length === 1 ? '' : 's'})\n\n`);
-        const byFile = {};
-        matches.forEach(m => {
-          if (!byFile[m.shortName]) byFile[m.shortName] = [];
-          byFile[m.shortName].push(m);
-        });
+        const byFile = groupByFile(matches);
         for (const [file, locs] of Object.entries(byFile)) {
-          md.appendMarkdown(`**${file}**\n`);
+          const isCurrent = locs[0].isCurrent;
+          md.appendMarkdown(`**${file}${isCurrent ? ' (current)' : ''}**\n`);
           locs.slice(0, 5).forEach(loc => {
             const arg = encodeURIComponent(JSON.stringify([loc.uri.toString(), loc.line - 1]));
             md.appendMarkdown(`- [Line ${loc.line}](command:code-impact.openFile?${arg}) — \`${loc.preview}\`\n`);
@@ -104,44 +99,76 @@ function activate(context) {
 }
 
 function updateStatusBar() {
-  if (currentWord && currentWord !== 'none' && currentWord.length >= 3) {
-    statusBarItem.text = `$(list-tree) Impact: ${currentWord}`;
+  if (currentWord && currentWord !== 'none' && currentWord.length >= 3 && lastMatchCount > 0) {
+    statusBarItem.text = `$(list-tree) Impact: ${lastMatchCount}`;
+    statusBarItem.tooltip = `Code Impact: ${lastMatchCount} location${lastMatchCount === 1 ? '' : 's'} for "${currentWord}"`;
+  } else if (currentWord && currentWord !== 'none' && currentWord.length >= 3) {
+    statusBarItem.text = `$(list-tree) Impact: 0`;
+    statusBarItem.tooltip = `No other matches for "${currentWord}"`;
   } else {
     statusBarItem.text = '$(list-tree) Impact';
+    statusBarItem.tooltip = 'Code Impact – click to focus panel';
   }
+}
+
+function groupByFile(matches) {
+  const byFile = {};
+  matches.forEach(m => {
+    if (!byFile[m.shortName]) byFile[m.shortName] = [];
+    byFile[m.shortName].push(m);
+  });
+  return byFile;
 }
 
 async function findMatches(word, currentUri) {
   const config = vscode.workspace.getConfiguration('codeImpact');
-  const maxResults = config.get('maxResults', 12);
+  const maxResults = config.get('maxResults', 20);
+  const maxPerFile = config.get('maxPerFile', 5);
+  const patterns = config.get('filePatterns', ['**/*.cs']);
   const matches = [];
-  const files = await vscode.workspace.findFiles('**/*.cs', '**/node_modules/**');
+  const fileCounts = new Map();
 
-  // Improved matching: word boundary
   const regex = new RegExp(`\\b${escapeRegExp(word)}\\b`);
 
-  for (const file of files) {
+  for (const pattern of patterns) {
     if (matches.length >= maxResults) break;
-    try {
-      const doc = await vscode.workspace.openTextDocument(file);
-      if (currentUri && doc.uri.toString() === currentUri.toString()) continue;
-      const lines = doc.getText().split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        if (regex.test(line) && !isInCommentOrString(line, line.indexOf(word))) {
-          const relative = vscode.workspace.asRelativePath(file);
-          const shortName = relative.split('/').pop() || relative;
-          matches.push({
-            uri: file,
-            shortName,
-            line: i + 1,
-            preview: line.trim().substring(0, 70)
-          });
+    const files = await vscode.workspace.findFiles(pattern, '**/node_modules/**');
+    for (const file of files) {
+      if (matches.length >= maxResults) break;
+      const shortName = (vscode.workspace.asRelativePath(file).split('/').pop() || '');
+      if ((fileCounts.get(shortName) || 0) >= maxPerFile) continue;
+
+      try {
+        const doc = await vscode.workspace.openTextDocument(file);
+        const isCurrent = currentUri && doc.uri.toString() === currentUri.toString();
+        const lines = doc.getText().split('\n');
+        for (let i = 0; i < lines.length; i++) {
           if (matches.length >= maxResults) break;
+          if ((fileCounts.get(shortName) || 0) >= maxPerFile) break;
+
+          const line = lines[i];
+          if (regex.test(line) && !isInCommentOrString(line, line.indexOf(word))) {
+            matches.push({
+              uri: file,
+              shortName,
+              line: i + 1,
+              preview: line.trim().substring(0, 70),
+              isCurrent
+            });
+            fileCounts.set(shortName, (fileCounts.get(shortName) || 0) + 1);
+          }
         }
-      }
-    } catch (e) {}
+      } catch (e) {}
+    }
   }
+
+  matches.sort((a, b) => {
+    if (a.isCurrent && !b.isCurrent) return -1;
+    if (!a.isCurrent && b.isCurrent) return 1;
+    return a.shortName.localeCompare(b.shortName);
+  });
+
+  lastMatchCount = matches.length;
   return matches;
 }
 
@@ -173,42 +200,58 @@ class ImpactProvider {
   refresh() { this._onDidChangeTreeData.fire(); }
   getTreeItem(element) { return element; }
 
-  async getChildren() {
+  async getChildren(element) {
+    if (element) {
+      return element.matches.map(m => {
+        const item = new vscode.TreeItem(`Line ${m.line}`, vscode.TreeItemCollapsibleState.None);
+        item.description = m.preview;
+        item.tooltip = m.preview;
+        item.iconPath = new vscode.ThemeIcon('symbol-method');
+        item.command = {
+          command: 'code-impact.openFile',
+          title: 'Open',
+          arguments: [m.uri, m.line - 1]
+        };
+        return item;
+      });
+    }
+
     if (currentWord === 'none' || currentWord.length < 3) {
       const empty = new vscode.TreeItem('No selection');
-      empty.description = 'Place cursor on a function or right-click → Show Impact';
+      empty.description = 'Place cursor on a function or identifier';
       empty.iconPath = new vscode.ThemeIcon('info');
       return [empty];
     }
-
-    const header = new vscode.TreeItem(`SELECTED: ${currentWord.toUpperCase()}`);
-    header.iconPath = new vscode.ThemeIcon('target');
 
     const matches = await findMatches(currentWord, vscode.window.activeTextEditor?.document.uri);
 
     if (matches.length === 0) {
       const none = new vscode.TreeItem('No other matches found');
+      none.description = 'Try selecting a different identifier or check your file patterns setting';
       none.iconPath = new vscode.ThemeIcon('info');
-      return [header, none];
+      return [none];
     }
 
-    const countItem = new vscode.TreeItem(`${matches.length} location${matches.length === 1 ? '' : 's'}`);
-    countItem.iconPath = new vscode.ThemeIcon('list-flat');
+    const byFile = groupByFile(matches);
+    const items = [];
 
-    const items = matches.map(m => {
-      const item = new vscode.TreeItem(`${m.shortName} : ${m.line}`);
-      item.description = m.preview;
-      item.tooltip = m.preview;
-      item.iconPath = new vscode.ThemeIcon('file-code');
-      item.command = {
-        command: 'code-impact.openFile',
-        title: 'Open',
-        arguments: [m.uri, m.line - 1]
-      };
-      return item;
-    });
+    const header = new vscode.TreeItem(`${currentWord} (${matches.length})`);
+    header.iconPath = new vscode.ThemeIcon('target');
+    items.push(header);
 
-    return [header, countItem, ...items];
+    for (const [file, locs] of Object.entries(byFile)) {
+      const isCurrent = locs[0].isCurrent;
+      const fileItem = new vscode.TreeItem(
+        `${file}${isCurrent ? ' (current)' : ''}`,
+        vscode.TreeItemCollapsibleState.Expanded
+      );
+      fileItem.description = `${locs.length} match${locs.length === 1 ? '' : 'es'}`;
+      fileItem.iconPath = new vscode.ThemeIcon(isCurrent ? 'file' : 'file-code');
+      fileItem.matches = locs;
+      items.push(fileItem);
+    }
+
+    return items;
   }
 }
 
